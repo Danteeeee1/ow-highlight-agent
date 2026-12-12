@@ -304,43 +304,61 @@ def detect_ocr(video: str | Path, cfg: dict, meta: dict,
     signals: list[dict] = []
     ocr_calls = 0
 
-    # ---- 阶段一：读帧流，收集待 OCR 帧（窗口过滤 + 帧差跳过不变） ----
+    # ---- 阶段一：读帧流，收集待 OCR 帧（帧差跳过不变） ----
+    # 窗口模式逐窗口 -ss 快 seek 解码（只解窗口素材而非全片：实测
+    # 300s 视频的 67s 窗口，全片流解码 ~30s → 窗口解码 ~8s）。
+    # 关键：窗口起点对齐到全局帧网格（floor(lo*fps)/fps）——否则 -ss 流
+    # 的采样时刻与原全片流错位（如 168.75 vs 整秒），帧集合不同会漏读
+    # 播报行（实测少读 2 条击杀）。对齐后帧时刻集合与原逻辑完全一致。
+    import math
     frame_size = w * h * 3
     vf = f"fps={fps},crop={w}:{h}:{x}:{y}"
-    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
-           "-i", str(video), "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    spans_raw = [(float(lo), float(hi)) for lo, hi in (windows or [])]
+    if not spans_raw:
+        spans_raw = [(0.0, float(meta["duration"]))]
+    spans = []
+    for lo, hi in spans_raw:
+        lo = math.floor(lo * fps) / fps
+        hi = math.ceil(hi * fps) / fps
+        if hi > lo:
+            spans.append((lo, hi))
     collected: list[tuple[float, object]] = []
     prev = None
     idx = 0
     with tempfile.TemporaryFile(mode="w+b") as errfile:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile,
-                                creationflags=NO_WINDOW)
-        assert proc.stdout is not None
-        try:
-            while True:
-                frame = read_exact(proc.stdout, frame_size)
-                if len(frame) < frame_size:
-                    break
-                t = idx / fps
-                idx += 1
-                if windows and not _in_windows(t, windows):
-                    continue  # 窗口之外：这段不可能有播报变化
-                img = np.frombuffer(frame, dtype=np.uint8).reshape(h, w, 3)
-                diff = (float(np.abs(img.astype(np.int16)
-                                     - prev.astype(np.int16)).mean())
-                        if prev is not None else 1e9)
-                prev = img
-                signals.append({"t": round(t, 3), "feed_diff": round(diff, 2)})
-                if diff < still_diff:
-                    continue  # 播报区没变：跳过 OCR
-                collected.append((t, img))
-        finally:
-            proc.stdout.close()
-            rc = proc.wait()
-        if rc != 0:
-            errfile.seek(0)
-            detail = errfile.read().decode("utf-8", "replace").strip()[-1200:]
-            log(f"OCR 解码失败: {detail}", "warn")
+        for w_lo, w_hi in spans:
+            cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
+                   "-ss", f"{w_lo:.3f}", "-i", str(video),
+                   "-t", f"{max(w_hi - w_lo, 0.1):.3f}",
+                   "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile,
+                                    creationflags=NO_WINDOW)
+            assert proc.stdout is not None
+            w_idx = 0
+            try:
+                while True:
+                    frame = read_exact(proc.stdout, frame_size)
+                    if len(frame) < frame_size:
+                        break
+                    t = (int(round(w_lo * fps)) + w_idx) / fps
+                    w_idx += 1
+                    idx += 1
+                    img = np.frombuffer(frame, dtype=np.uint8).reshape(h, w, 3)
+                    diff = (float(np.abs(img.astype(np.int16)
+                                         - prev.astype(np.int16)).mean())
+                            if prev is not None else 1e9)
+                    prev = img
+                    signals.append({"t": round(t, 3), "feed_diff": round(diff, 2)})
+                    if diff < still_diff:
+                        continue  # 播报区没变：跳过 OCR
+                    collected.append((t, img))
+            finally:
+                proc.stdout.close()
+                proc.wait()
+        errfile.seek(0)
+        detail = errfile.read().decode("utf-8", "replace").strip()[-1200:]
+        if detail:
+            log(f"OCR 解码告警: {detail}", "warn")
 
     # ---- 阶段二：并发 OCR 全部帧（无状态、bit 级一致） ----
     results = pool.map([img for _t, img in collected])

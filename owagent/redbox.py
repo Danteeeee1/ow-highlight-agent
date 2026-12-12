@@ -83,6 +83,20 @@ def _read_feed(video: Path, t: float, roi: tuple[int, int, int, int]):
     return _grab_frame(video, t, f"crop={w}:{h}:{x}:{y}", w, h)
 
 
+def _grab_rows_worker(args):
+    """Worker: grab one feed frame + run the pure-pixel verdict in-process.
+
+    No OCR, no state: the per-group best-of-ladder logic stays in the
+    parent. Returns (idx, strong_rows or -1 on seek failure).
+    """
+    idx, t, video_str, vf, out_w, out_h = args
+    from .skull import _grab_frame
+    img = _grab_frame(video_str, t, vf, out_w, out_h)
+    if img is None:
+        return idx, -1
+    return idx, _strong_rows(img)
+
+
 def _group_gates(gate_events: list[dict], duration: float) -> list[float]:
     """Collapse recall events into group start times (same as killcard)."""
     ts = sorted(e["t"] for e in gate_events)
@@ -132,14 +146,43 @@ def detect_redbox(video: str | Path, cfg: dict, meta: dict,
 
     events: list[dict] = []
     reads = 0
-    for g in gates:
+    # ---- v0.11 无损提速：459 次串行 seek 进程 → 任务级并发 ----
+    # 纯像素判定无状态：worker 内 grab + _strong_rows，主进程跑组内
+    # best-of-ladder 逻辑（与串行逐字一致）
+    from .ocrpool import DEFAULT_WORKERS
+    workers = int(cfg.get("redbox", {}).get("workers")
+                  or cfg.get("ocr", {}).get("workers", DEFAULT_WORKERS))
+    ladder_times = [g + off for g in gates for off in READ_LADDER]
+    rows: list[int]
+    if workers > 1 and len(ladder_times) >= 16:
+        from concurrent.futures import ProcessPoolExecutor
+        items = [(i, float(t), str(video), f"crop={w}:{h}:{x}:{y}", w, h)
+                 for i, t in enumerate(ladder_times)]
+        out = [-1] * len(items)
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for idx, val in pool.map(_grab_rows_worker, items, chunksize=8):
+                    out[idx] = val
+            rows = out
+        except Exception as exc:  # noqa: BLE001
+            log(f"红框并发读帧失败，回退串行: {str(exc)[:120]}", "warn")
+            rows = []
+    else:
+        rows = []
+    if not rows:
+        for t in ladder_times:
+            img = _read_feed(video, t, roi)
+            rows.append(-1 if img is None else _strong_rows(img))
+
+    n_ladder = len(READ_LADDER)
+    for gi, g in enumerate(gates):
         best = 0
-        for off in READ_LADDER:
-            img = _read_feed(video, g + off, roi)
+        for li in range(n_ladder):
+            val = rows[gi * n_ladder + li]
             reads += 1
-            if img is None:
+            if val < 0:
                 continue
-            best = max(best, _strong_rows(img))
+            best = max(best, val)
         if best >= STRONG_ROWS:
             events.append({
                 "t": round(g, 3), "source": "redbox",

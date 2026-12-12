@@ -263,23 +263,79 @@ def detect_pov(video: str | Path, cfg: dict, meta: dict,
         + (f"（{' / '.join(f'{lo:.0f}-{hi:.0f}s' for lo, hi in windows_raw)}" if windows_raw else "")
         + f"；{len(anchors)} 个击杀锚点", "pov")
 
-    reads = 0
+    # ---- v0.11 无损提速：名牌/播报读数批量预读 ----
+    # 原逻辑 26 次 (seek+OCR) 串行 ≈ 40s；读时刻全部可提前确定（窗口采样
+    # 步进 + 锚点 + offset 展开），批量并发 ≈ 12s。结果按时刻查表消费，
+    # 名字提取（_leftmost_name）与全部判定逻辑留在主进程不变。
+    from .ocrpool import DEFAULT_WORKERS, GrabOcrPool
+    workers = int(cfg.get("pov", {}).get("workers")
+                  or cfg.get("ocr", {}).get("workers", DEFAULT_WORKERS))
+    pool = GrabOcrPool({"Global.max_side_len": 480, "Global.text_score": 0.4},
+                       workers=workers)
+    card_vf = f"crop={card_roi[2]}:{card_roi[3]}:{card_roi[0]}:{card_roi[1]}"
+    feed_vf = f"crop={feed_roi[2]}:{feed_roi[3]}:{feed_roi[0]}:{feed_roi[1]}"
+
+    card_times: set[float] = set()
+    for lo, hi in windows_raw:
+        t = lo + 0.5
+        while t <= hi:
+            for off in ANCHOR_READ_OFFSETS:
+                if 0 <= t + off < duration:
+                    card_times.add(round(t + off, 3))
+            t += CARD_SAMPLE_STEP
+    for a in anchors:
+        for off in ANCHOR_READ_OFFSETS:
+            if 0 <= a + off < duration:
+                card_times.add(round(a + off, 3))
+    feed_times: set[float] = set()
+    for a in anchors:
+        for off in (-0.5, 0.8, 1.8):
+            if 0 <= a + off < duration:
+                feed_times.add(round(a + off, 3))
+
+    card_res: dict[float, object] = {}
+    feed_res: dict[float, object] = {}
+    if card_times:
+        ordered = sorted(card_times)
+        for t, res in zip(ordered, pool.map(ordered, video, card_vf,
+                                            card_roi[2], card_roi[3])):
+            card_res[t] = res
+    if feed_times:
+        ordered = sorted(feed_times)
+        for t, res in zip(ordered, pool.map(ordered, video, feed_vf,
+                                            feed_roi[2], feed_roi[3])):
+            feed_res[t] = res
+    pool.close()
+    reads = len(card_times) + len(feed_times)
+
     windows: list[dict] = []
     anchor_views: dict[float, str] = {}
 
     def _card_name(t: float) -> str:
-        nonlocal reads
         best = ""
         for off in ANCHOR_READ_OFFSETS:
-            tt = t + off
-            if not (0 <= tt < duration):
+            tt = round(t + off, 3)
+            res = card_res.get(tt)
+            if res is None:
                 continue
-            reads += 1
-            n = _read_card(video, tt, card_roi, engine)
+            n = _leftmost_name(res)
             if n:
                 best = n
                 break
         return best
+
+    def _anchor_feed_names(a: float) -> list[str]:
+        """Killer names on the feed around anchor a (from pre-read results)."""
+        names: list[str] = []
+        for off in (-0.5, 0.8, 1.8):
+            res = feed_res.get(round(a + off, 3))
+            if res is None:
+                continue
+            from .ocr import _parse_rows
+            for killer, _victim, _score in _parse_rows(res, 0):
+                if _is_name(killer):
+                    names.append(killer)
+        return names
 
     for lo, hi in windows_raw:
         names: list[tuple[float, str]] = []
@@ -337,12 +393,10 @@ def detect_pov(video: str | Path, cfg: dict, meta: dict,
     if not owner:
         votes: list[str] = []
         for a in live_anchors:
-            reads += 1
-            votes.extend(_feed_killers_at(video, a, feed_roi, engine))
+            votes.extend(_anchor_feed_names(a))
         if not votes:
             for a in anchors:
-                reads += 1
-                votes.extend(_feed_killers_at(video, a, feed_roi, engine))
+                votes.extend(_anchor_feed_names(a))
         owner = _vote_owner(votes)
         if owner:
             log(f"视角判定：{len(live_anchors)} 个本人视角锚点投票 → 目标用户「{owner}」", "pov")

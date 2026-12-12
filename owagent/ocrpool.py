@@ -24,6 +24,8 @@ DEFAULT_THREADS = 4      # ORT 线程上限：单帧全核性能的 ~96%
 MIN_BATCH = 12           # 小于此帧数直接串行（spawn + 引擎初始化不划算）
 INIT_COST_SEC = 12.0     # 4 worker 冷启动估算（引擎初始化 ~3s/worker）
 
+_ENGINE = None           # per-process engine (set by _worker_init)
+
 
 def _worker_init(params: dict) -> None:
     global _ENGINE
@@ -32,6 +34,79 @@ def _worker_init(params: dict) -> None:
     _ENGINE = RapidOCR(params=params)
     # RapidOCR 初始化会重置 logger：必须在引擎创建之后再压级别（v0.7.1 教训）
     logging.getLogger("RapidOCR").setLevel(logging.WARNING)
+
+
+def _grab_ocr_worker(args):
+    """Worker: grab one frame at time t, OCR it, return raw result data.
+
+    Used by the gated ladder channels (killcard / pov anchor reads) where
+    each read is (seek + OCR) and reads are mutually independent - the
+    per-read state machines stay in the parent process.
+    """
+    idx, t, video_str, vf, out_w, out_h = args
+    if _ENGINE is None:
+        return idx, None
+    from .skull import _grab_frame
+    img = _grab_frame(video_str, t, vf, out_w, out_h)
+    if img is None:
+        return idx, None
+    res = _ENGINE(img)
+    return idx, SimpleNamespace(
+        boxes=list(res.boxes) if getattr(res, "boxes", None) is not None else [],
+        txts=list(res.txts) if getattr(res, "txts", None) is not None else [],
+        scores=list(res.scores) if getattr(res, "scores", None) is not None else [],
+    )
+
+
+class GrabOcrPool:
+    """Parallel (frame-grab + OCR) reads at arbitrary timestamps.
+
+    map(times, video, vf, out_w, out_h) -> ordered list of result-like
+    objects (or None where the seek failed). Same engine/params/frames as
+    the serial path - the parsing state machines stay in the caller.
+    """
+
+    def __init__(self, params: dict, workers: int = DEFAULT_WORKERS):
+        self.params = dict(params)
+        self.workers = max(1, int(workers or 1))
+        self._executor = None
+
+    def map(self, times: list[float], video, vf: str,
+            out_w: int, out_h: int) -> list:
+        times = list(times)
+        if not times:
+            return []
+        if self.workers < 2 or len(times) < MIN_BATCH:
+            return self._serial(times, video, vf, out_w, out_h)
+        params = {**self.params,
+                  "EngineConfig.onnxruntime.intra_op_num_threads": DEFAULT_THREADS}
+        from concurrent.futures import ProcessPoolExecutor
+        items = [(i, float(t), str(video), vf, out_w, out_h)
+                 for i, t in enumerate(times)]
+        out: list = [None] * len(times)
+        try:
+            if self._executor is None:
+                self._executor = ProcessPoolExecutor(
+                    max_workers=self.workers,
+                    initializer=_worker_init, initargs=(params,))
+            for idx, res in self._executor.map(_grab_ocr_worker, items, chunksize=4):
+                out[idx] = res
+        except Exception as exc:  # noqa: BLE001
+            log(f"grab+OCR 并发池失败，回退串行: {str(exc)[:120]}", "warn")
+            self.close()
+            return self._serial(times, video, vf, out_w, out_h)
+        return out
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown()
+            self._executor = None
+
+    def _serial(self, times, video, vf, out_w, out_h):
+        _worker_init(self.params)
+        items = [(i, float(t), str(video), vf, out_w, out_h)
+                 for i, t in enumerate(times)]
+        return [res for _i, res in map(_grab_ocr_worker, items)]
 
 
 def _worker_ocr(item: tuple[int, object]):

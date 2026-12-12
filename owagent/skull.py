@@ -55,6 +55,64 @@ TRACK_GAP = 0.35           # hits farther apart than this start a new track
 CONFIRM_BEFORE = 1.5       # feed OCR offset before the skull
 CONFIRM_AFTER = 1.2        # feed OCR offset after the skull
 
+# 两遍扫描（v0.11 无损提速）：第一遍 8fps 只做"红色像素计数"预筛，
+# 命中时段再 16fps 精扫完整眼窝签名管线。无损证明：骷髅寿命下限
+# 0.15s > 8fps 帧间隔 0.125s——任何真骷髅至少落进一帧；且预筛条件
+# （存在红色像素）远比完整判定宽松，不存在"预筛漏检"（场景红光误
+# 触发预筛没关系，精扫阶段眼窝签名会剔除）。
+PRESCAN_FPS = 8
+PRE_RED_MIN = 20           # 预筛红像素计数下限（真 blob ≥ BLOB_MIN*scale ≈ 35）
+PRE_BACK = 0.5             # 命中帧回看余量（上一 8fps 帧未命中 → blob 在其后出现）
+PRE_FWD = 1.5              # 命中帧前看余量（寿命上界 0.5s + track 合并余量）
+PRE_MERGE_GAP = 1.0        # 相邻命中窗口合并上限
+
+
+def _prescan_windows(video: Path, vf_crop: str, cw: int, ch: int,
+                     duration: float, prescan_fps: float) -> list[tuple[float, float]]:
+    """Pass 1: cheap red-pixel counting at prescan_fps → fine-scan windows."""
+    import cv2
+    import numpy as np
+
+    frame_size = cw * ch * 3
+    vf = f"fps={prescan_fps},{vf_crop}"
+    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
+           "-i", str(video), "-vf", vf, "-pix_fmt", "rgb24",
+           "-f", "rawvideo", "-"]
+    hit_ts: list[float] = []
+    with tempfile.TemporaryFile(mode="w+b") as errfile:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile,
+                                creationflags=NO_WINDOW)
+        assert proc.stdout is not None
+        idx = 0
+        try:
+            while True:
+                frame = read_exact(proc.stdout, frame_size)
+                if len(frame) < frame_size:
+                    break
+                t = idx / prescan_fps
+                idx += 1
+                img = np.frombuffer(frame, dtype=np.uint8).reshape(ch, cw, 3)
+                hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+                h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+                n = int((((h < 12) | (h > 168)) & (s > 70) & (v > 90)).sum())
+                if n >= PRE_RED_MIN:
+                    hit_ts.append(t)
+        finally:
+            proc.stdout.close()
+            proc.wait()
+    if not hit_ts:
+        return []
+    # 命中帧 → 覆盖窗口 → 合并
+    spans = sorted((max(0.0, t - PRE_BACK), min(duration, t + PRE_FWD))
+                   for t in hit_ts)
+    merged: list[list[float]] = []
+    for lo, hi in spans:
+        if merged and lo <= merged[-1][1] + PRE_MERGE_GAP:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return [(lo, hi) for lo, hi in merged]
+
 
 def _frame_hits(img, scale: float) -> list[dict]:
     """All skull-shaped blobs in one frame (crosshair zone only).
@@ -176,42 +234,62 @@ def detect_skull(video: str | Path, cfg: dict, meta: dict) -> dict:
 
     sk = cfg.get("skull", {})
     fps = float(sk.get("fps", 16))
+    prescan_fps = float(sk.get("prescan_fps", PRESCAN_FPS))
     scale = meta["height"] / REF_H
     cw, ch = int(CROP_HALF_W * scale * 2), int(CROP_HALF_H * scale * 2)
     x0 = int(meta["width"] / 2 - CROP_HALF_W * scale)
     y0 = int(meta["height"] / 2 - CROP_HALF_H * scale)
-    vf = f"fps={fps},crop={cw}:{ch}:{max(x0, 0)}:{max(y0, 0)}"
+    vf_crop = f"crop={cw}:{ch}:{max(x0, 0)}:{max(y0, 0)}"
+    vf = f"fps={fps},{vf_crop}"
 
-    log(f"OW 击杀骷髅头识别：准星区 {cw}x{ch} @ {fps}fps，"
-        f"眼窝签名（双孔 dy<{EYE_DY_MAX*scale:.0f}px dx {EYE_DX_MIN*scale:.0f}-{EYE_DX_MAX*scale:.0f}px）", "skull")
+    log(f"OW 击杀骷髅头识别：准星区 {cw}x{ch}，预筛 {prescan_fps}fps → "
+        f"精扫 {fps}fps，眼窝签名（双孔 dy<{EYE_DY_MAX*scale:.0f}px "
+        f"dx {EYE_DX_MIN*scale:.0f}-{EYE_DX_MAX*scale:.0f}px）", "skull")
 
+    # ---- 第一遍：红像素预筛（便宜：每帧一次 HSV 计数） ----
+    windows = _prescan_windows(Path(video), vf_crop, cw, ch,
+                               float(meta["duration"]), prescan_fps) \
+        if prescan_fps > 0 and fps > prescan_fps \
+        else [(0.0, float(meta["duration"]))]
+    total_scan = sum(hi - lo for lo, hi in windows)
+    log(f"骷髅头预筛：{len(windows)} 个精扫窗口共 {total_scan:.0f}s"
+        f"（全片 {meta['duration']:.0f}s）", "skull")
+
+    # ---- 第二遍：命中窗口 16fps 精扫（完整判定管线不变） ----
     frame_size = cw * ch * 3
     hits: list[tuple[float, dict]] = []
+    frames = 0
     with tempfile.TemporaryFile(mode="w+b") as errfile:
-        cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
-               "-i", str(video), "-vf", vf, "-pix_fmt", "rgb24",
-               "-f", "rawvideo", "-"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile,
-                                creationflags=NO_WINDOW)
-        assert proc.stdout is not None
-        idx = 0
-        try:
-            while True:
-                frame = read_exact(proc.stdout, frame_size)
-                if len(frame) < frame_size:
-                    break
-                t = idx / fps
-                idx += 1
-                img = np.frombuffer(frame, dtype=np.uint8).reshape(ch, cw, 3)
-                for hit in _frame_hits(img, scale):
-                    hits.append((t, hit))
-        finally:
-            proc.stdout.close()
-            rc = proc.wait()
-        if rc != 0:
+        for w_lo, w_hi in windows:
+            cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
+                   "-ss", f"{w_lo:.3f}", "-i", str(video),
+                   "-t", f"{max(w_hi - w_lo, 0.1):.3f}",
+                   "-vf", vf, "-pix_fmt", "rgb24",
+                   "-f", "rawvideo", "-"]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile,
+                                    creationflags=NO_WINDOW)
+            assert proc.stdout is not None
+            idx = 0
+            try:
+                while True:
+                    frame = read_exact(proc.stdout, frame_size)
+                    if len(frame) < frame_size:
+                        break
+                    t = w_lo + idx / fps
+                    idx += 1
+                    frames += 1
+                    img = np.frombuffer(frame, dtype=np.uint8).reshape(ch, cw, 3)
+                    for hit in _frame_hits(img, scale):
+                        hits.append((t, hit))
+            finally:
+                proc.stdout.close()
+                proc.wait()
+        rc = 0
+        if errfile:
             errfile.seek(0)
             detail = errfile.read().decode("utf-8", "replace").strip()[-800:]
-            log(f"骷髅头通道解码失败: {detail}", "warn")
+            if detail:
+                log(f"骷髅头通道解码告警: {detail}", "warn")
 
     # ---- group hits into tracks (position continuity), then score ----
     tracks: list[dict] = []
@@ -304,5 +382,5 @@ def detect_skull(video: str | Path, cfg: dict, meta: dict) -> dict:
 
     log(f"骷髅头扫描完成：{len(hits)} 帧命中 → {len(events)} 个候选"
         f"（剔除 {n_static} 个静态物，{confirmed} 个经击杀播报确认为玩家击杀）", "skull")
-    return {"events": events, "frames": int(len(hits) and hits[-1][0] * fps + 1 or 0),
+    return {"events": events, "frames": frames,
             "fps": fps, "candidates": len(events), "confirmed": confirmed}

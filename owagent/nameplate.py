@@ -51,19 +51,21 @@ MIN_READS = 5            # 主名至少出现的读数次数（防单帧噪声�
 NAME_SIM = 0.72          # 拼写聚类阈值（LDWMD/LDDWMD/LOWMD 归一簇）
 MATCH_SIM = 0.45         # killer 名与主名的匹配下限（低于此=不是同一人）
 POV_MIN_HITS = 3         # 连续同名非主名读数 ≥3 次 → 观战他人区间
-POV_MAX_GAP = 11.0       # 区间内读数间隔上限（停扫后哨兵 10s 间隔 + 容差）
+POV_MAX_GAP = 4.0        # 区间内读数间隔上限（常规 2s 采样下 ≥6s 段可检出；
+                         # 停扫模式下动态放宽到 11s 匹配 10s 哨兵间隔）
 POV_PAD = 2.0            # 观战区间前后外扩秒数
 
-# 聪明停扫（v0.10 方案二）：名字信息很快饱和——分批 OCR，主名一确认
-# （读数达标且占比高）就停止常规采样，剩余帧降为哨兵（每 10s 一帧）
-# 只负责观战切换监测。实测名字不变期间名牌区帧差 mean 35+（半透明
-# HUD 后的世界画面剧变），像素比对无法区分换人与背景变化，停扫只能
-# 用降频哨兵而非帧差触发。
+# 聪明停扫（v0.10 引入，v0.11 默认关闭）：名字信息很快饱和——分批
+# OCR，主名一确认（读数达标且占比高）就停止常规采样，剩余帧降为
+# 哨兵（每 10s 一帧）只监测观战切换。实测名字不变期间名牌区帧差
+# mean 35+（半透明 HUD 后的世界画面剧变），像素比对无法区分换人
+# 与背景变化，停扫只能用降频哨兵——代价是观战段检出从 ≥6s 弱化
+# 到 ≥30s。v0.11 起默认关闭（smart_stop: false）：OCR 并发池已把
+# 全采样成本降到 ~20s，观战检测精度优先。
 CONFIRM_BATCH = 16       # 每批 OCR 帧数
 CONFIRM_READS = 10       # 主名读数达到此数即确认（停扫条件一）
 CONFIRM_RATIO = 0.7      # 主簇占已读数比例（停扫条件二）
-SENTINEL_EVERY = 5       # 停扫后每 N 帧取 1 帧哨兵（0.5fps × 5 = 10s 间隔，
-                         # 与 POV_MAX_GAP 匹配：长观战段 ≥30s 仍可检出 3 次同名）
+SENTINEL_EVERY = 5       # 停扫后每 N 帧取 1 帧哨兵（0.5fps × 5 = 10s 间隔）
 
 # 名牌区会读到的非玩家名词（大厅/英雄选择界面、状态提示）
 _NOT_NAME = ("车", "聊天", "英雄", "信息", "铁壁", "威能", "选择", "管理",
@@ -152,7 +154,8 @@ def _vote_player(reads: list[tuple[float, str]]) -> tuple[str, list[str]]:
 
 
 def _other_pov_stretches(others: list[tuple[float, str]], player: str,
-                         duration: float) -> list[tuple[float, float]]:
+                         duration: float,
+                         max_gap: float = POV_MAX_GAP) -> list[tuple[float, float]]:
     """Continuous stretches showing the same non-owner name → spectate POV."""
     if not others or not player:
         return []
@@ -160,7 +163,7 @@ def _other_pov_stretches(others: list[tuple[float, str]], player: str,
     stretches: list[list[tuple[float, str]]] = []
     for t, n in sorted(others):
         if stretches and _similar(_norm(n), _norm(stretches[-1][-1][1])) >= NAME_SIM \
-                and t - stretches[-1][-1][0] <= POV_MAX_GAP:
+                and t - stretches[-1][-1][0] <= max_gap:
             stretches[-1].append((t, n))
         else:
             stretches.append([(t, n)])
@@ -268,32 +271,44 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict,
             detail = errfile.read().decode("utf-8", "replace").strip()[-800:]
             log(f"名牌通道解码失败: {detail}", "warn")
 
-    # ---- 阶段二：分批 OCR，主名确认后停扫（剩余帧降为哨兵） ----
+    # ---- 阶段二：OCR ----
+    # 默认（smart_stop=false）：全采样一次性并发 map——OCR 并发池已把
+    # 成本降到 ~20s，观战检测精度（2s 采样 × 3 次同名 = ≥6s 段）优先。
+    # smart_stop=true：分批 OCR + 主名确认后停扫（省时但观战段检出弱化
+    # 到 ≥30s，见常量区说明）。
+    smart_stop = bool(npc.get("smart_stop", False))
     reads: list[tuple[float, str]] = []
     ocr_calls = 0
-    confirmed_stop = False
-    i = 0
-    while i < len(batch):
-        chunk = batch[i:i + CONFIRM_BATCH]
-        i += CONFIRM_BATCH
-        results = pool.map([img for _t, img in chunk])
-        ocr_calls += len(chunk)
-        for (t, _img), res in zip(chunk, results):
+    stopped = False
+    if not smart_stop:
+        results = pool.map([img for _t, img in batch])
+        ocr_calls = len(batch)
+        for (t, _img), res in zip(batch, results):
             for n in _frame_names(res):
                 reads.append((t, n))
-        if confirmed_stop or len(chunk) < CONFIRM_BATCH:
-            break                          # 已停扫（哨兵已在 chunk 里）或帧尽
-        # 主名确认判定：读数达量 + 主簇占比高 → 剩余帧降为哨兵
-        cand, _ = _vote_player(reads)
-        if cand:
-            n_hit = sum(1 for _, n in reads
-                        if _similar(_norm(n), _norm(cand)) >= NAME_SIM)
-            if n_hit >= CONFIRM_READS and n_hit / max(len(reads), 1) >= CONFIRM_RATIO:
-                rest = batch[i:]
-                batch = batch[:i] + rest[::SENTINEL_EVERY]
-                confirmed_stop = True
-                log(f"名牌通道：主名「{cand}」已确认（{n_hit} 次读数），"
-                    f"停止常规采样，剩余帧降为 {SENTINEL_EVERY / fps:.0f}s 哨兵", "nameplate")
+    else:
+        i = 0
+        while i < len(batch):
+            chunk = batch[i:i + CONFIRM_BATCH]
+            i += CONFIRM_BATCH
+            results = pool.map([img for _t, img in chunk])
+            ocr_calls += len(chunk)
+            for (t, _img), res in zip(chunk, results):
+                for n in _frame_names(res):
+                    reads.append((t, n))
+            if stopped or len(chunk) < CONFIRM_BATCH:
+                break                      # 已停扫（哨兵已在 chunk 里）或帧尽
+            # 主名确认判定：读数达量 + 主簇占比高 → 剩余帧降为哨兵
+            cand, _ = _vote_player(reads)
+            if cand:
+                n_hit = sum(1 for _, n in reads
+                            if _similar(_norm(n), _norm(cand)) >= NAME_SIM)
+                if n_hit >= CONFIRM_READS and n_hit / max(len(reads), 1) >= CONFIRM_RATIO:
+                    rest = batch[i:]
+                    batch = batch[:i] + rest[::SENTINEL_EVERY]
+                    stopped = True
+                    log(f"名牌通道：主名「{cand}」已确认（{n_hit} 次读数），"
+                        f"停止常规采样，剩余帧降为 {SENTINEL_EVERY / fps:.0f}s 哨兵", "nameplate")
 
     player, others = _vote_player(reads)
     # 主名稳定性：读数次数不足时不采信（大厅残影/战斗噪声）
@@ -302,7 +317,10 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict,
         log(f"名牌通道：候选名「{player}」仅 {player_reads} 次读数（< {MIN_READS}），不采信",
             "nameplate")
         player = ""
-    other_pov = _other_pov_stretches(others, player, float(meta["duration"])) if player else []
+    # 停扫模式哨兵 10s 间隔：区间判定上限放宽到 11s（否则哨兵读数必然断开）
+    gap = 11.0 if (smart_stop and stopped) else POV_MAX_GAP
+    other_pov = _other_pov_stretches(others, player, float(meta["duration"]),
+                                     max_gap=gap) if player else []
 
     if player:
         span = [t for t, n in reads if _similar(_norm(n), _norm(player)) >= NAME_SIM]

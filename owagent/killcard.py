@@ -65,21 +65,14 @@ STALE_SEC = 8.0      # 连续 >8s 读不到任何卡牌 = 回合已结束，旧�
 UPSCALE = 3          # 卡牌数字只有 ~15px，OCR 前放大 3 倍
 
 
-def _read_digit(video: Path, t: float, roi: tuple[int, int, int, int],
-                engine) -> tuple[int, float] | None:
-    """OCR the card stack once at time t; return (count, conf) or None.
+def _parse_digit(res) -> tuple[int, float] | None:
+    """Parse one OCR result of the card stack; return (count, conf) or None.
 
     Takes the RIGHTMOST valid digit box - the fan grows rightward, so the
     rightmost card is the newest and carries the current round count.
+    (Pure parsing: the frame grab + OCR now run in a parallel pool - v0.11.)
     """
-    x, y, w, h = roi
-    from .skull import _grab_frame
-    img = _grab_frame(video, t, f"crop={w}:{h}:{x}:{y},scale={w*UPSCALE}:{h*UPSCALE}:flags=lanczos",
-                      w * UPSCALE, h * UPSCALE)
-    if img is None:
-        return None
-    res = engine(img)
-    if res is None or res.txts is None:
+    if res is None or not getattr(res, "txts", None):
         return None
     best: tuple[int, float, float] | None = None   # (cx, digit, conf)
     boxes = list(res.boxes) if res.boxes is not None else []
@@ -140,30 +133,40 @@ def detect_killcard(video: str | Path, cfg: dict, meta: dict,
     h = int(roi_cfg["h"] * meta["height"])
     w = min(w, meta["width"] - x)
     h = min(h, meta["height"] - y)
-    roi = (x, y, w, h)
 
-    engine = RapidOCR(params={"Global.max_side_len": 640,
-                              "Global.text_score": 0.4})
-    # 注意：必须在引擎创建之后再压日志级别——RapidOCR 初始化会重置 logger
-    # 为 INFO 并强加 handler（v0.4.0 起的静音失效根因，实测验证）
-    import logging
-    logging.getLogger("RapidOCR").setLevel(logging.WARNING)
     video = Path(video)
     duration = float(meta["duration"])
     gates = _group_gates(gate_events, duration)
     log(f"CS2 击杀卡牌识别：卡牌区 {w}x{h}@({x},{y})，{len(gates)} 个召回事件组"
         f"（阶梯 {len(READ_LADDER)} 点读数）", "killcard")
 
+    # ---- v0.11 无损提速：读数任务级并发 ----
+    # 每次 (seek + OCR) 是独立任务（差分状态机在读完全部结果后才跑），
+    # 串行时 436s 里 ~312s 是串行 OCR、~111s 是 260 次 seek 进程启动。
+    # 并发池 worker 内 grab+OCR；解析/状态机逻辑留在主进程逐字不变。
+    from .ocrpool import DEFAULT_WORKERS, GrabOcrPool
+    workers = int(kc.get("workers") or cfg.get("ocr", {}).get("workers", DEFAULT_WORKERS))
+    pool = GrabOcrPool({"Global.max_side_len": 640, "Global.text_score": 0.4},
+                       workers=workers)
+    vf = (f"crop={w}:{h}:{x}:{y},"
+          f"scale={w*UPSCALE}:{h*UPSCALE}:flags=lanczos")
+    ladder_times = [g + off for g in gates for off in READ_LADDER]
+    results = pool.map(ladder_times, video, vf, w * UPSCALE, h * UPSCALE)
+    pool.close()
+    # results[i] 对应 (gates[i // len(READ_LADDER)], READ_LADDER[i % len])
+    per_task = [_parse_digit(res) for res in results]
+
     events: list[dict] = []
     reads = 0
     prev: int | None = None           # 上一次确认的回合计数（回合内单调递增）
     last_card_t = -1e9                # 最近一次读到卡牌的时刻
     empty_streak = 0                  # 连续读不到卡牌的门控组数（回合结束证据）
-    for g in gates:
+    n_ladder = len(READ_LADDER)
+    for gi, g in enumerate(gates):
         series: list[tuple[float, int]] = []   # (offset, count) 有效读数序列
         best_conf = 0.0
-        for off in READ_LADDER:
-            r = _read_digit(video, g + off, roi, engine)
+        for li, off in enumerate(READ_LADDER):
+            r = per_task[gi * n_ladder + li]
             reads += 1
             if r is not None:
                 series.append((off, r[0]))
