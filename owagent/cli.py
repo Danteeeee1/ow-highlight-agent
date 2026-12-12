@@ -285,8 +285,11 @@ def _detect_source(video: Path, meta: dict, cfg: dict) -> dict:
     # 名牌同时是视角信号：观战他人时换成被观战者名（同 CS2 底部信息卡）。
     np_info: dict = {"player": "", "other_pov": [], "reads": []}
     if cfg.get("nameplate", {}).get("enabled") and cfg.get("recognizer", {}).get("game") == "overwatch":
+        # start_hint：首个视觉召回事件的时刻 ≈ 对局已开始（大厅无 HUD，跳过前段）
+        first_evt = min((float(e["t"]) for e in visual["events"]), default=None) \
+            if visual is not None else None
         try:
-            np_info = detect_nameplate(video, cfg, meta)
+            np_info = detect_nameplate(video, cfg, meta, start_hint=first_evt)
         except NameplateNotReady as exc:
             log(f"名牌通道不可用：{exc}", "warn")
             log("本次跳过名牌识别（不影响出片；安装依赖后重启生效）", "warn")

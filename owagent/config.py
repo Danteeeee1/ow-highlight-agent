@@ -62,7 +62,8 @@ DEFAULT_CONFIG = {
         "streak_window": 6.0,
         "feed_persist_sec": 25.0,
         "player_name": "",
-        "max_side_len": 320
+        "max_side_len": 320,
+        "workers": 4
     },
     "skull": {
         "_comment": "OW 专属通道：屏幕中心击杀确认骷髅头（只有击杀者本人能看到，"
@@ -97,15 +98,18 @@ DEFAULT_CONFIG = {
         "enabled": True
     },
     "nameplate": {
-        "_comment": "OW 专属通道：左下角玩家名牌。名牌是唯一持续印着录像者名字的"
+        "_comment": "OW 专属通道：左下角名牌。名牌是唯一持续印着录像者名字的"
                     "HUD——读到的名字注入 ocr.player_name（用户已配置时不覆盖），"
                     "并与右上播报行协同：击杀者名=名牌名 → 本人击杀铁证；骷髅头确认"
-                    "事件的 killer 名与名牌名不符则撤销确认。观战他人时名牌换成被观战"
-                    "者名，连续非主名段整段剔除。仅 overwatch 生效；"
-                    "ROI 按 1920x1080 16:9 实测，依赖 rapidocr，缺失自动跳过",
+                    "事件的 killer 名与名牌名不符则撤销确认。聪明停扫：主名确认"
+                    "（≥10 次读数且占比 ≥70%）后停止常规采样，剩余帧降为 10s "
+                    "哨兵只监测观战切换（≥30s 的长观战段仍可检出）。"
+                    "ROI 默认只框『等级+名字』条（背景噪声少、读数更干净），"
+                    "仅 overwatch 生效；依赖 rapidocr，缺失自动跳过；"
+                    "workers 为并发进程数（0/1=串行）",
         "enabled": True,
-        "roi": {"x": 0.031, "y": 0.852, "w": 0.26, "h": 0.13},
-        "fps": 0.5
+        "fps": 0.5,
+        "workers": 0
     },
     "detect": {
         "diff_gain": 60.0,

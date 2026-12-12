@@ -291,26 +291,27 @@ def detect_ocr(video: str | Path, cfg: dict, meta: dict,
     else:
         mode = f"{len(windows)} 个窗口共 {sum(hi - lo for lo, hi in windows):.0f}s"
 
-    engine = RapidOCR(params={"Global.max_side_len": int(oc.get("max_side_len", 320)),
-                              "Global.text_score": min_score})
-    # 必须在引擎创建之后再压日志级别：RapidOCR 初始化会把 logger 重置为 INFO
-    # 并强加自己的 StreamHandler——"先设级别再建引擎"的旧写法会被覆盖（静音失效根因）
-    import logging
-    logging.getLogger("RapidOCR").setLevel(logging.WARNING)
-    frame_size = w * h * 3
-    vf = f"fps={fps},crop={w}:{h}:{x}:{y}"
-    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
-           "-i", str(video), "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
-    log(f"OCR 击杀播报识别（{game}）：ROI x={x} y={y} w={w} h={h} @ {fps}fps，{mode}", "ocr")
+    from .ocrpool import OcrPool, DEFAULT_WORKERS
+    workers = int(oc.get("workers", DEFAULT_WORKERS))
+    pool = OcrPool({"Global.max_side_len": int(oc.get("max_side_len", 320)),
+                    "Global.text_score": min_score}, workers=workers)
+    log(f"OCR 击杀播报识别（{game}）：ROI x={x} y={y} w={w} h={h} @ {fps}fps，"
+        f"{mode}（并发 {workers}w）", "ocr")
 
     # (norm_killer, norm_victim) -> first-seen t；OCR 抖动用模糊匹配归并
     active: dict[tuple[str, str], dict] = {}
     kills: list[dict] = []
     signals: list[dict] = []
-    prev = None
-    idx = 0
     ocr_calls = 0
 
+    # ---- 阶段一：读帧流，收集待 OCR 帧（窗口过滤 + 帧差跳过不变） ----
+    frame_size = w * h * 3
+    vf = f"fps={fps},crop={w}:{h}:{x}:{y}"
+    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
+           "-i", str(video), "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    collected: list[tuple[float, object]] = []
+    prev = None
+    idx = 0
     with tempfile.TemporaryFile(mode="w+b") as errfile:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile,
                                 creationflags=NO_WINDOW)
@@ -332,30 +333,7 @@ def detect_ocr(video: str | Path, cfg: dict, meta: dict,
                 signals.append({"t": round(t, 3), "feed_diff": round(diff, 2)})
                 if diff < still_diff:
                     continue  # 播报区没变：跳过 OCR
-                ocr_calls += 1
-                rows = _parse_rows(engine(img), top_skip_px)
-                seen_now: list[tuple[str, str]] = []
-                for killer, victim, score in rows:
-                    key = _match_active(killer, victim, active)
-                    dup_in_frame = key in seen_now if key else False
-                    fresh = (key is None
-                             or t - active[key]["first"] > persist_sec
-                             or dup_in_frame)
-                    if key is None and _is_fade_artifact(killer, victim, active):
-                        continue  # 淡出行被拦腰截断产生的假“击杀”
-                    if fresh:
-                        kills.append({"t": round(t, 3), "killer": killer,
-                                      "victim": victim, "conf": round(score, 3)})
-                        active[(_norm_name(killer), _norm_name(victim))] = {
-                            "first": t, "last": t}
-                        seen_now.append((_norm_name(killer), _norm_name(victim)))
-                    elif key is not None:
-                        active[key]["last"] = t
-                        seen_now.append(key)
-                # 滚出屏幕的行：过期回收
-                for key in list(active):
-                    if active[key]["last"] < t - persist_sec:
-                        del active[key]
+                collected.append((t, img))
         finally:
             proc.stdout.close()
             rc = proc.wait()
@@ -363,6 +341,36 @@ def detect_ocr(video: str | Path, cfg: dict, meta: dict,
             errfile.seek(0)
             detail = errfile.read().decode("utf-8", "replace").strip()[-1200:]
             log(f"OCR 解码失败: {detail}", "warn")
+
+    # ---- 阶段二：并发 OCR 全部帧（无状态、bit 级一致） ----
+    results = pool.map([img for _t, img in collected])
+    ocr_calls = len(collected)
+
+    # ---- 阶段三：按时间序重放帧结果跑去重状态机（与串行逐帧等价） ----
+    for (t, _img), res in zip(collected, results):
+        rows = _parse_rows(res, top_skip_px)
+        seen_now: list[tuple[str, str]] = []
+        for killer, victim, score in rows:
+            key = _match_active(killer, victim, active)
+            dup_in_frame = key in seen_now if key else False
+            fresh = (key is None
+                     or t - active[key]["first"] > persist_sec
+                     or dup_in_frame)
+            if key is None and _is_fade_artifact(killer, victim, active):
+                continue  # 淡出行被拦腰截断产生的假“击杀”
+            if fresh:
+                kills.append({"t": round(t, 3), "killer": killer,
+                              "victim": victim, "conf": round(score, 3)})
+                active[(_norm_name(killer), _norm_name(victim))] = {
+                    "first": t, "last": t}
+                seen_now.append((_norm_name(killer), _norm_name(victim)))
+            elif key is not None:
+                active[key]["last"] = t
+                seen_now.append(key)
+        # 滚出屏幕的行：过期回收
+        for key in list(active):
+            if active[key]["last"] < t - persist_sec:
+                del active[key]
 
     _canon_killers(kills)
     player_key = ""
@@ -398,6 +406,7 @@ def detect_ocr(video: str | Path, cfg: dict, meta: dict,
     log(f"OCR 扫描 {idx} 帧（{idx / fps:.0f}s，实际 OCR {ocr_calls} 次），"
         f"读到 {len(kills)} 条击杀播报"
         + (f"，玩家「{player}」最高连杀 {top[0]}" if player and top[0] > 1 else ""), "ocr")
+    pool.close()
     return {"events": events, "signals": signals, "frames": idx, "fps": fps,
             "kills": kills, "player": player, "backend": "rapidocr",
             "ocr_calls": ocr_calls, "roi_px": [x, y, w, h]}

@@ -39,8 +39,11 @@ class NameplateNotReady(ToolError):
     """The nameplate channel cannot run (missing rapidocr)."""
 
 
-# 左下角名牌 ROI（相对坐标，1920x1080 实测 x60-560 / y920-1060）
-PLATE_ROI = {"x": 0.031, "y": 0.852, "w": 0.26, "h": 0.13}
+# 名字条小 ROI（相对坐标，1920x1080 实测 x158 y956 260x60）：
+# 只框住「等级数字+名字」条——不含血量条与半透明背景的世界画面。
+# 实测读数比大 ROI 更干净（背景噪声字消失、等级数字独立成框），
+# 且推理时间不变（det/rec 模型输入尺寸主导）。
+PLATE_ROI = {"x": 0.0823, "y": 0.885, "w": 0.1354, "h": 0.0556}
 
 FPS = 0.5                # 名牌是常驻 HUD：0.5fps 足够
 STILL_DIFF = 3.0         # 帧差低于此值跳过 OCR（画面没变）
@@ -48,8 +51,19 @@ MIN_READS = 5            # 主名至少出现的读数次数（防单帧噪声�
 NAME_SIM = 0.72          # 拼写聚类阈值（LDWMD/LDDWMD/LOWMD 归一簇）
 MATCH_SIM = 0.45         # killer 名与主名的匹配下限（低于此=不是同一人）
 POV_MIN_HITS = 3         # 连续同名非主名读数 ≥3 次 → 观战他人区间
-POV_MAX_GAP = 4.0        # 区间内读数间隔上限（超过则断开）
+POV_MAX_GAP = 11.0       # 区间内读数间隔上限（停扫后哨兵 10s 间隔 + 容差）
 POV_PAD = 2.0            # 观战区间前后外扩秒数
+
+# 聪明停扫（v0.10 方案二）：名字信息很快饱和——分批 OCR，主名一确认
+# （读数达标且占比高）就停止常规采样，剩余帧降为哨兵（每 10s 一帧）
+# 只负责观战切换监测。实测名字不变期间名牌区帧差 mean 35+（半透明
+# HUD 后的世界画面剧变），像素比对无法区分换人与背景变化，停扫只能
+# 用降频哨兵而非帧差触发。
+CONFIRM_BATCH = 16       # 每批 OCR 帧数
+CONFIRM_READS = 10       # 主名读数达到此数即确认（停扫条件一）
+CONFIRM_RATIO = 0.7      # 主簇占已读数比例（停扫条件二）
+SENTINEL_EVERY = 5       # 停扫后每 N 帧取 1 帧哨兵（0.5fps × 5 = 10s 间隔，
+                         # 与 POV_MAX_GAP 匹配：长观战段 ≥30s 仍可检出 3 次同名）
 
 # 名牌区会读到的非玩家名词（大厅/英雄选择界面、状态提示）
 _NOT_NAME = ("车", "聊天", "英雄", "信息", "铁壁", "威能", "选择", "管理",
@@ -166,11 +180,17 @@ def _other_pov_stretches(others: list[tuple[float, str]], player: str,
     return [(lo, hi) for lo, hi in merged]
 
 
-def detect_nameplate(video: str | Path, cfg: dict, meta: dict) -> dict:
+def detect_nameplate(video: str | Path, cfg: dict, meta: dict,
+                     start_hint: float | None = None) -> dict:
     """Read the bottom-left nameplate: target user name + POV stretches.
 
     Returns {"player", "reads", "other_pov", "frames", "ocr_calls"}.
     `player` is '' when no stable name was found (degrade gracefully).
+
+    `start_hint` (seconds, optional): earliest moment the match is live
+    (e.g. the first visual recall event - recorded HUD exists only
+    in-match). Frames before it are skipped: lobby/heroes-select screens
+    carry no nameplate, so this is lossless and saves their OCR cost.
     """
     game = cfg.get("recognizer", {}).get("game", "overwatch")
     if game != "overwatch":
@@ -185,6 +205,7 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict) -> dict:
             "安装: pip install -r requirements-ocr.txt") from exc
 
     from .util import even
+    from .ocrpool import OcrPool, DEFAULT_WORKERS
     npc = cfg.get("nameplate", {})
     roi = {**PLATE_ROI, **(npc.get("roi") or {})}
     x = even(int(roi["x"] * meta["width"]))
@@ -193,22 +214,32 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict) -> dict:
     h = even(min(int(roi["h"] * meta["height"]), meta["height"] - y))
     fps = float(npc.get("fps", FPS))
     still = float(npc.get("still_diff", STILL_DIFF))
+    workers = int(npc.get("workers") or cfg.get("ocr", {}).get("workers", DEFAULT_WORKERS))
 
-    engine = RapidOCR(params={"Global.max_side_len": 480,
-                              "Global.text_score": 0.4})
-    # RapidOCR 初始化会重置 logger：必须在引擎创建之后压级别（v0.7.1 教训）
-    import logging
-    logging.getLogger("RapidOCR").setLevel(logging.WARNING)
+    pool = OcrPool({"Global.max_side_len": 480, "Global.text_score": 0.4},
+                   workers=workers)
 
-    log(f"OW 名牌识别：左下角 ROI x={x} y={y} w={w} h={h} @ {fps}fps", "nameplate")
+    # 大厅/英雄选择界面没有名牌：从"首个视觉事件-15s"起扫（零漏读）。
+    # 实测 3:45 录像前 84s 是大厅，白跑 42 帧 OCR
+    skip_before = 0.0
+    if start_hint is not None and start_hint > 0:
+        skip_before = max(0.0, float(start_hint) - 15.0)
+        if skip_before > 0:
+            log(f"名牌通道：从 {skip_before:.0f}s 起扫（前段无对局 HUD，跳过）", "nameplate")
+
+    log(f"OW 名牌识别：名字条 ROI x={x} y={y} w={w} h={h} @ {fps}fps（并发 {workers}w）",
+        "nameplate")
     frame_size = w * h * 3
     vf = f"fps={fps},crop={w}:{h}:{x}:{y}"
-    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
-           "-i", str(video), "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    # -ss 起点快 seek：skip_before 之前的大厅段不解码（零漏读，见上）
+    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
+    if skip_before > 1.0:
+        cmd += ["-ss", f"{skip_before:.3f}"]
+    cmd += ["-i", str(video), "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
 
-    reads: list[tuple[float, str]] = []
+    # ---- 阶段一：读帧流（帧差跳过），收集待 OCR 帧 ----
+    batch: list[tuple[float, object]] = []      # (t, img)
     idx = 0
-    ocr_calls = 0
     prev = None
     with tempfile.TemporaryFile(mode="w+b") as errfile:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile,
@@ -219,7 +250,7 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict) -> dict:
                 frame = read_exact(proc.stdout, frame_size)
                 if len(frame) < frame_size:
                     break
-                t = idx / fps
+                t = idx / fps + skip_before   # -ss 起点 seek 后流内时间从 0 重算
                 idx += 1
                 img = np.frombuffer(frame, dtype=np.uint8).reshape(h, w, 3)
                 diff = (float(np.abs(img.astype(np.int16)
@@ -228,9 +259,7 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict) -> dict:
                 prev = img
                 if diff < still:
                     continue               # 画面没变（名牌常驻）
-                ocr_calls += 1
-                for n in _frame_names(engine(img)):
-                    reads.append((t, n))
+                batch.append((t, img))
         finally:
             proc.stdout.close()
             rc = proc.wait()
@@ -238,6 +267,33 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict) -> dict:
             errfile.seek(0)
             detail = errfile.read().decode("utf-8", "replace").strip()[-800:]
             log(f"名牌通道解码失败: {detail}", "warn")
+
+    # ---- 阶段二：分批 OCR，主名确认后停扫（剩余帧降为哨兵） ----
+    reads: list[tuple[float, str]] = []
+    ocr_calls = 0
+    confirmed_stop = False
+    i = 0
+    while i < len(batch):
+        chunk = batch[i:i + CONFIRM_BATCH]
+        i += CONFIRM_BATCH
+        results = pool.map([img for _t, img in chunk])
+        ocr_calls += len(chunk)
+        for (t, _img), res in zip(chunk, results):
+            for n in _frame_names(res):
+                reads.append((t, n))
+        if confirmed_stop or len(chunk) < CONFIRM_BATCH:
+            break                          # 已停扫（哨兵已在 chunk 里）或帧尽
+        # 主名确认判定：读数达量 + 主簇占比高 → 剩余帧降为哨兵
+        cand, _ = _vote_player(reads)
+        if cand:
+            n_hit = sum(1 for _, n in reads
+                        if _similar(_norm(n), _norm(cand)) >= NAME_SIM)
+            if n_hit >= CONFIRM_READS and n_hit / max(len(reads), 1) >= CONFIRM_RATIO:
+                rest = batch[i:]
+                batch = batch[:i] + rest[::SENTINEL_EVERY]
+                confirmed_stop = True
+                log(f"名牌通道：主名「{cand}」已确认（{n_hit} 次读数），"
+                    f"停止常规采样，剩余帧降为 {SENTINEL_EVERY / fps:.0f}s 哨兵", "nameplate")
 
     player, others = _vote_player(reads)
     # 主名稳定性：读数次数不足时不采信（大厅残影/战斗噪声）
@@ -258,6 +314,7 @@ def detect_nameplate(video: str | Path, cfg: dict, meta: dict) -> dict:
     else:
         log("名牌通道：未读到稳定玩家名（保持原玩家推断逻辑）", "nameplate")
 
+    pool.close()
     return {"player": player, "reads": [{"t": round(t, 1), "name": n} for t, n in reads],
             "other_pov": other_pov, "frames": idx, "ocr_calls": ocr_calls}
 
