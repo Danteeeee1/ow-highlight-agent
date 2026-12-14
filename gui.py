@@ -361,6 +361,10 @@ class App:
         numrow(1, 3, "事件后留白(秒)", self.var_post, 0, 30, 0.5)
         self.var_maxseg = tk.StringVar(value="8")
         numrow(2, 0, "VLM 复核段数", self.var_maxseg, 1, 20, 1, "每段一次调用")
+        # OCR 并发进程数（v0.11.1）：所有 OCR 池共享（播报/名牌/卡牌/红框/视角）。
+        # 实测 32 核：4w=41.8s / 16w=38.2s（+9%）；>4 进程时每进程线程自动降为 2
+        self.var_workers = tk.StringVar(value="4")
+        numrow(2, 3, "OCR 并发", self.var_workers, 1, 24, 1, "进程数")
 
         opts = ttk.Frame(pf)
         opts.pack(fill="x", pady=(6, 0))
@@ -450,6 +454,10 @@ class App:
         try:  # 复核段数非 CLI 参数，直接落到配置
             cfg["review"]["max_segments"] = max(1, int(self.var_maxseg.get()))
         except (ValueError, KeyError):
+            pass
+        try:  # OCR 并发进程数（非 CLI 参数）：所有 OCR 池共享
+            cfg.setdefault("ocr", {})["workers"] = max(1, int(self.var_workers.get()))
+        except ValueError:
             pass
         return cfg, args
 

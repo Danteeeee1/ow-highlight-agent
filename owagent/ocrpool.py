@@ -19,12 +19,22 @@ from types import SimpleNamespace
 
 from .util import log
 
-DEFAULT_WORKERS = 4      # 实测 4w x intra4 = 2.9x；6 worker 无进一步收益
-DEFAULT_THREADS = 4      # ORT 线程上限：单帧全核性能的 ~96%
+DEFAULT_WORKERS = 4      # 实测 4w x intra4 = 2.9x
+DEFAULT_THREADS = 4      # ORT 线程/worker（workers<=4 时；5+ 时降为 2，见 _threads_for）
 MIN_BATCH = 12           # 小于此帧数直接串行（spawn + 引擎初始化不划算）
 INIT_COST_SEC = 12.0     # 4 worker 冷启动估算（引擎初始化 ~3s/worker）
 
 _ENGINE = None           # per-process engine (set by _worker_init)
+
+
+def _threads_for(workers: int) -> int:
+    """ORT threads per worker, tuned by a measured matrix (32 cores):
+
+    4w x intra4 = 41.8s / 8w x intra4 = 44.3s (worse - core contention)
+    8w x intra2 = 41.7s / 12w x intra2 = 38.3s / 16w x intra2 = 38.2s (best)
+    So: few workers get the full 4 threads; 5+ workers drop to 2 each.
+    """
+    return DEFAULT_THREADS if workers <= DEFAULT_WORKERS else 2
 
 
 def _worker_init(params: dict) -> None:
@@ -79,7 +89,7 @@ class GrabOcrPool:
         if self.workers < 2 or len(times) < MIN_BATCH:
             return self._serial(times, video, vf, out_w, out_h)
         params = {**self.params,
-                  "EngineConfig.onnxruntime.intra_op_num_threads": DEFAULT_THREADS}
+                  "EngineConfig.onnxruntime.intra_op_num_threads": _threads_for(self.workers)}
         from concurrent.futures import ProcessPoolExecutor
         items = [(i, float(t), str(video), vf, out_w, out_h)
                  for i, t in enumerate(times)]
@@ -148,7 +158,7 @@ class OcrPool:
             return self._serial(frames)
         # 限 ORT 线程：多进程并发下避免核争抢（见模块 docstring 实测数据）
         params = {**self.params,
-                  "EngineConfig.onnxruntime.intra_op_num_threads": DEFAULT_THREADS}
+                  "EngineConfig.onnxruntime.intra_op_num_threads": _threads_for(self.workers)}
         from concurrent.futures import ProcessPoolExecutor
         out: list = [None] * len(frames)
         try:
